@@ -4,6 +4,9 @@ on:
   push:
     branches:
       - main
+      # This fork's default branch: Panteon's host pulls `latest` from it, for amd64 and arm64 (Graviton). Without it
+      # `latest` was pushed by hand, for amd64 only.
+      - feat/socialagent-pool
     tags:
       - "meridian-v*"
   pull_request:
