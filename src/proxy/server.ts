@@ -326,6 +326,8 @@ export type { LineageResult }
 const exec = promisify(execCallback)
 /** Abort reason of the passthrough single-step stop: a normal tool-boundary end, not a client abort. */
 const PASSTHROUGH_SINGLE_STEP_ABORT_REASON = "passthrough single-step complete"
+/** Least time between the starts of two request-triggered session GC sweeps (MERIDIAN_SESSION_GC_MIN_INTERVAL_MS). */
+export const DEFAULT_SESSION_GC_MIN_INTERVAL_MS = 15_000
 
 // Max gap between real upstream messages before we treat the stream as stalled.
 // Must be > slowest legitimate TTFB / server-side thinking pause, and < the
@@ -990,6 +992,23 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     }
   }
 
+  // A sweep reconciles every stored resource, so its cost grows with the store.
+  // Sweeping after every published turn made that cost per request: on a few
+  // thousand stored sessions, most of the proxy's CPU. A published turn asks for
+  // a sweep instead, and asks within this interval of the last sweep's start
+  // collapse into one sweep when it has passed. Nothing waits on those sweeps:
+  // the superseded transcript sits out a grace period of minutes before deletion
+  // anyway. Abandoned forks and recoveries still sweep at once, since a retry may
+  // be waiting on the lease that sweep releases. 0 sweeps after every turn, as before.
+  const sessionGcMinIntervalMs = Math.max(0, envInt("SESSION_GC_MIN_INTERVAL_MS", DEFAULT_SESSION_GC_MIN_INTERVAL_MS))
+  let sessionGcLastStartedAt = Number.NEGATIVE_INFINITY
+  let sessionGcDeferred: ReturnType<typeof setTimeout> | undefined
+  let sessionGcClosed = false
+  const cancelDeferredSessionGc = (): void => {
+    if (sessionGcDeferred) clearTimeout(sessionGcDeferred)
+    sessionGcDeferred = undefined
+  }
+
   const sweepSessionGc = (): Promise<void> => {
     if (sessionGcRunning) return sessionGcRunning
     sessionGcRunning = (async () => {
@@ -1025,6 +1044,34 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       sessionGcRunning = undefined
     })
     return sessionGcRunning
+  }
+
+  /** A sweep that records its start, so requests within the interval wait for the next one. */
+  const startSessionGcSweep = (): Promise<void> => {
+    if (!sessionGcRunning) {
+      // This sweep covers whatever a request asked for before it started.
+      cancelDeferredSessionGc()
+      sessionGcLastStartedAt = Date.now()
+    }
+    return sweepSessionGc()
+  }
+
+  /** What a request does when it leaves something for the GC: sweep now, or once the interval has passed. */
+  const requestSessionGcSweep = (): void => {
+    if (sessionGcClosed) return
+    const wait = sessionGcLastStartedAt + sessionGcMinIntervalMs - Date.now()
+    if (wait <= 0) {
+      void startSessionGcSweep()
+      return
+    }
+    if (sessionGcDeferred) return
+    // One timer at most, cleared by the next sweep and by closeBackend, so an
+    // embedder that closes the backend is left with no timer of ours.
+    sessionGcDeferred = setTimeout(() => {
+      sessionGcDeferred = undefined
+      if (!sessionGcClosed) void startSessionGcSweep()
+    }, wait)
+    sessionGcDeferred.unref?.()
   }
 
   // Default: share the process-wide budget, because the failure this guards
@@ -2490,7 +2537,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             claudeLog("session.fork_abandon_failed", { reason, error: message })
           })
           releaseManagedPins()
-          void sweepSessionGc()
+          void startSessionGcSweep()
         })()
         managedForkAbandonment = pending
         return pending
@@ -5889,13 +5936,13 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     // Concurrent headerless chats may share it; let the CAS winner
                     // own resume state without failing the other successful response.
                     claudeLog("session.fingerprint_publication_lost", {})
-                    void sweepSessionGc()
+                    void startSessionGcSweep()
                   } else if (mappingStored) {
                     mappingExpectedGeneration = mappingStored
                     if (managedForkTarget?.sessionId === currentSessionId) {
                       managedForkPublished = true
                       releaseManagedPins()
-                      void sweepSessionGc()
+                      requestSessionGcSweep()
                     }
                     commitSessionTurn(currentSessionId)
                   }
@@ -7272,13 +7319,13 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     // Concurrent headerless chats may share it; let the CAS winner
                     // own resume state without failing the other successful response.
                     claudeLog("session.fingerprint_publication_lost", {})
-                    void sweepSessionGc()
+                    void startSessionGcSweep()
                   } else if (mappingStored) {
                     mappingExpectedGeneration = mappingStored
                     if (managedForkTarget?.sessionId === currentSessionId) {
                       managedForkPublished = true
                       releaseManagedPins()
-                      void sweepSessionGc()
+                      requestSessionGcSweep()
                     }
                     commitSessionTurn(currentSessionId)
                   }
@@ -7613,7 +7660,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                       throw new Error("Shared session mapping changed before silent recovery publication")
                     }
                     claudeLog("session.fingerprint_publication_lost", { mode: "silent_recovery" })
-                    void sweepSessionGc()
+                    void startSessionGcSweep()
                   } else {
                     currentSessionId = recoverySessionId
                     nextPassthroughToolCallAssistantUuid = recoveryToolCallAssistantUuid
@@ -7624,7 +7671,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     sdkUuidMap.push(...recoverySdkUuidMap)
                     mappingExpectedGeneration = recoveryMappingStored
                     recoveryForkPublished = true
-                    void sweepSessionGc()
+                    void startSessionGcSweep()
                     commitSessionTurn(recoverySessionId)
                   }
                 }
@@ -7693,7 +7740,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                         error: error instanceof Error ? error.message : String(error),
                       })
                     })
-                    void sweepSessionGc()
+                    void startSessionGcSweep()
                   }
                   if (priorityRollbackRetirement) await priorityRollbackRetirement
                   releaseRecoveryForkPins?.()
@@ -8345,7 +8392,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     if (managedForkTarget?.sessionId === currentSessionId) {
                       managedForkPublished = true
                       releaseManagedPins()
-                      void sweepSessionGc()
+                      requestSessionGcSweep()
                     }
                     commitSessionTurn(currentSessionId)
                   }
@@ -12281,6 +12328,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     initPlugins: initPluginsAsync,
     closeBackend: () => {
       if (backendClosePromise) return backendClosePromise
+      // A deferred sweep must not start on a backend that is closing.
+      sessionGcClosed = true
+      cancelDeferredSessionGc()
       beginDrain()
       backendClosePromise = (async () => {
         const results = await Promise.allSettled([
@@ -12310,7 +12360,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       }
     },
     getInFlightCount,
-    sweepSessionGc,
+    sweepSessionGc: startSessionGcSweep,
     tickCacheKeepalive: () => cacheKeepalive.tick(),
     ...(chatGptSource ? { chatGpt: {
       mode: chatGptSource.mode,
