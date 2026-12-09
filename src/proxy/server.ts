@@ -1,4 +1,5 @@
 import { providerPageHtml } from '../telemetry/providerPage'
+import { DEFAULT_PROCESS_MEMORY_LOG_MS, startProcessMemoryLog } from './processMemory'
 import { providerOverview, isProviderFilter } from '../telemetry/providerView'
 import { PAGE_LAYOUTS, isPageLayout, resolvePageLayout, withSavedLayout } from '../telemetry/pageLayout'
 import { ClaudeProviderFacts, disabledProvider, providerSnapshot } from './backends/providerStatus'
@@ -12682,6 +12683,11 @@ export async function startProxyServer(config: Partial<ProxyConfig> = {}): Promi
     if (authKeepaliveInterval.unref) authKeepaliveInterval.unref()
   }
 
+  // Where the process's memory is, every few minutes (processMemory.ts).
+  const stopProcessMemoryLog = startProcessMemoryLog(
+    envInt("PROCESS_MEMORY_LOG_MS", DEFAULT_PROCESS_MEMORY_LOG_MS),
+  )
+
   let closePromise: Promise<void> | undefined
   let idleExitCheck: ReturnType<typeof setInterval> | undefined
   const instance: ProxyInstance = {
@@ -12692,6 +12698,7 @@ export async function startProxyServer(config: Partial<ProxyConfig> = {}): Promi
         if (idleExitCheck) clearInterval(idleExitCheck)
         if (profileTokenRefreshInterval) clearInterval(profileTokenRefreshInterval)
         if (authKeepaliveInterval) clearInterval(authKeepaliveInterval)
+        stopProcessMemoryLog?.()
         if (sessionGcInterval) clearInterval(sessionGcInterval)
         if (cacheKeepaliveInterval) clearInterval(cacheKeepaliveInterval)
         // Refuse new work before potentially waiting for a deletion child.

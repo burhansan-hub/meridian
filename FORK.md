@@ -16,6 +16,7 @@ What the fork adds on top of upstream:
 | `MERIDIAN_REQUIRE_PROFILE=1`: never substitute another account for a missing, unknown or disabled `x-meridian-profile` (replaces SocialAgent's `meridian-strict-profiles.patch`) | `src/proxy/profiles.ts` | [profiles](docs/profiles.md#requiring-an-explicit-profile) |
 | `docker-compose.deploy.yml` and volume paths pre-created in the image | `docker-compose.deploy.yml`, `Dockerfile` | [deployment](docs/deployment.md#deploying-a-published-image) |
 | SQLite bookkeeping CPU: each connection keeps its compiled statements (bounded LRU, finalized on close) instead of compiling every query again, and published turns share one session GC sweep per `MERIDIAN_SESSION_GC_MIN_INTERVAL_MS` (15 s) instead of sweeping every stored session after each turn. On a store of a few thousand sessions those two were most of the proxy's CPU | `src/proxy/session/bookkeeping/nativeDatabase.ts`, `src/proxy/server.ts` | [configuration](docs/configuration.md) |
+| A `[MEMORY]` log line every `MERIDIAN_PROCESS_MEMORY_LOG_MS` (5 min): resident memory split into V8 heap, buffers and native, because RSS climbs with requests on a long-running instance and the remedy depends on which part grows | `src/proxy/processMemory.ts`, `src/proxy/server.ts` | [configuration](docs/configuration.md) |
 
 Upstream already had, and the fork relies on: browser and pasted-code Claude
 sign-in from `/profiles`, the priority failover pool with per-account cooldowns,
