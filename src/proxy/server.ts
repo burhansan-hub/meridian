@@ -33,6 +33,7 @@ import { getConnInfo } from "@hono/node-server/conninfo"
 import { socketActivationFd, parseIdleExitSeconds, isModelRequestPath } from "./socketActivation"
 import type { Server } from "node:http"
 import { join } from "node:path"
+import { mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { configPath } from "../configDir"
 import { withProfileConfigLock } from "./profileConfigStore"
 import { removeProfileLocked, setProfileDisabledLocked, type ProfileEditResult } from "./profileState"
@@ -150,6 +151,7 @@ import { extractLettaConversationId, LETTA_CONVERSATION_HEADER } from "./adapter
 import { isClaudeCodeClient } from "./adapters/claudecode"
 import { openAiAdapter, deriveToolLoopSessionId, SYNTHESIZED_SESSION_HEADER } from "./adapters/openai"
 import { translateResponsesToAnthropic, translateAnthropicToResponses, createResponsesSseTranslator, reasoningRequested, buildResponsesToolAliases, resolveCodexThreadIdentity, type ResponsesRequest, type AnthropicSseEvent as ResponsesAnthropicSseEvent } from "./openaiResponses"
+import { buildReplaySeed, claudeProjectDirName } from "./replaySeed"
 import { flattenAssistantContent, normalizeStructuredUserContent, replayToolResultHeader, frameStructuredReplay, coalesceStructuredUserMessages, coalesceTrailingSystemReminders, layoutReplayBlocks, type ReplayPart } from "./replay"
 import { unstreamedAssistantBlockFrames } from "./unstreamedAssistant"
 import { extractAdvisorModel, extractSystemText, getLastUserMessage, stripAdvisorTools, stripNonStandardStreamFields, MULTIMODAL_TYPES, buildToolUseIndex, frameReplayTurns } from "./messages"
@@ -2502,10 +2504,24 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       let managedFreshTarget = false
       let unexpectedManagedForkTarget: TranscriptLocator | undefined
       let releaseManagedForkPins: (() => void) | undefined
+      // A fresh replay's seed transcript (see replaySeed.ts): read once when the
+      // SDK child forks it, removed when this turn's transcript work ends.
+      let replaySeedFile: string | undefined
+      const removeReplaySeedFile = (): void => {
+        if (!replaySeedFile) return
+        const file = replaySeedFile
+        replaySeedFile = undefined
+        try {
+          rmSync(file, { force: true })
+        } catch (error) {
+          claudeLog("session.replay_seed_remove_failed", { error: error instanceof Error ? error.message : String(error) })
+        }
+      }
 
       const releaseManagedPins = (): void => {
         releaseManagedForkPins?.()
         releaseManagedForkPins = undefined
+        removeReplaySeedFile()
       }
 
       const abandonManagedFork = (reason: string): Promise<void> => {
@@ -4132,7 +4148,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       // In particular, a continuation resumed at an assistant tool_use expects
       // the client's real tool_result blocks, not a flattened transcript string.
       const hasMultimodal = messagesToConvert?.some((m: any) => hasMultimodalContent(m.content))
-      const hasPassthroughToolResults = Boolean(passthroughToolCallAssistantUuid) &&
+      let hasPassthroughToolResults = Boolean(passthroughToolCallAssistantUuid) &&
         messagesToConvert?.some((m: any) =>
           m.role === "user" && Array.isArray(m.content) &&
           m.content.some((block: any) => block?.type === "tool_result"))
@@ -4307,6 +4323,68 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             ? ["project"]
             : pipelineCtx.settingSources ?? []
 
+      // A fresh replay resumes a seed transcript built from the client's
+      // history, so earlier tool calls stay tool calls. Replayed as user text
+      // ("[Assistant: Previously called tool: ...]") the model copied that form
+      // and wrote calls into its answer instead of making them. Only the live
+      // tail after the last assistant turn is sent as input; history the seed
+      // cannot hold faithfully (see buildReplaySeed) replays as text as before.
+      let replaySeed: { sessionId: string; leafUuid: string; history: any[]; toolCallAssistantUuid: string | undefined; hadToolResults: boolean } | undefined
+      const dropReplaySeed = (reason: string): void => {
+        if (!replaySeed) return
+        claudeLog("session.replay_seed_dropped", { reason, seedSessionId: replaySeed.sessionId })
+        const dropped = replaySeed
+        messagesToConvert = dropped.history
+        passthroughToolCallAssistantUuid = dropped.toolCallAssistantUuid
+        replaySeed = undefined
+        removeReplaySeedFile()
+        hasPassthroughToolResults = dropped.hadToolResults
+        rebuildReplayPrompt()
+      }
+      // NOTE: only the passthrough adapter (LiteLLM-style gateways such as Hermes) seeds, and only a keyed conversation;
+      // other clients and headerless independent tool rounds keep their tested replay.
+      if (freshReplay && passthrough && adapter.name === "passthrough" && profileSessionId && !isUndo && independentCause !== "auxiliary-request" && managedFreshTarget && messagesToConvert?.length) {
+        try {
+          const seedSessionId = randomUUID()
+          const seedCwd = realpathSync.native(workingDirectory).normalize("NFC")
+          const seed = buildReplaySeed(messagesToConvert, {
+            sessionId: seedSessionId,
+            cwd: seedCwd,
+            model: String((model === "sonnet" ? resolvedSonnetModel : undefined) ?? model),
+            renderToolName: renderReplayToolName,
+            keepToolReferences: !clientToolSearch,
+            uuid: randomUUID,
+          })
+          if (seed) {
+            const directory = join(transcriptConfigDir, "projects", claudeProjectDirName(seedCwd))
+            mkdirSync(directory, { recursive: true })
+            const file = join(directory, `${seedSessionId}.jsonl`)
+            writeFileSync(file, seed.lines.join("\n") + "\n", { mode: 0o600 })
+            replaySeedFile = file
+            replaySeed = {
+              sessionId: seedSessionId,
+              leafUuid: seed.leafUuid,
+              history: messagesToConvert,
+              toolCallAssistantUuid: passthroughToolCallAssistantUuid,
+              hadToolResults: hasPassthroughToolResults,
+            }
+            messagesToConvert = seed.tail
+            if (seed.awaitsToolResults) {
+              passthroughToolCallAssistantUuid = seed.leafUuid
+              hasPassthroughToolResults = true
+            }
+            claudeLog("session.replay_seeded", {
+              seedSessionId, entries: seed.lines.length, tail: seed.tail.length, awaitsToolResults: seed.awaitsToolResults,
+            })
+          }
+        } catch (error) {
+          removeReplaySeedFile()
+          replaySeed = undefined
+          claudeLog("session.replay_seed_failed", { error: error instanceof Error ? error.message : String(error) })
+        }
+      }
+      const resumeShaped = (): boolean => isResume || replaySeed !== undefined
+
       let structuredMessages: Array<{ type: "user"; message: { role: string; content: any }; parent_tool_use_id: null }> | undefined
       let textPrompt: string | undefined
 
@@ -4323,7 +4401,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           // On first request, include everything.
           structuredMessages = []
 
-          if (isResume) {
+          if (resumeShaped()) {
             // Resume: only send user messages from the delta (SDK has the rest)
             for (const m of replayMessages) {
               if (m.role === "user") {
@@ -4375,7 +4453,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           // an answer before the final user question arrives. With one input,
           // media also stays visible in its original relative position (#553).
           if (structuredMessages.length > 1) {
-            structuredMessages = isResume
+            structuredMessages = resumeShaped()
               ? coalesceStructuredUserMessages(structuredMessages)
               : frameStructuredReplay(structuredMessages, replayMessages.at(-1)?.role === "user")
           }
@@ -4401,7 +4479,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           const promptTurns = replayMessages
             .map((m: { role: string; content: any }) => {
               if (m.role === "assistant") {
-                if (isResume) return { role: "assistant", text: "" }
+                if (resumeShaped()) return { role: "assistant", text: "" }
                 const assistantText = flattenAssistantContent(m.content, renderReplayToolName)
                 return { role: "assistant", text: assistantText ? `[Assistant: ${assistantText}]` : "" }
               }
@@ -4411,13 +4489,13 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           // history framed as context-only, the live user message terminal.
           // Resume deltas are tail-only and stay bare.
           const resumeDelta = promptTurns.map((t: { text: string }) => t.text).filter(Boolean).join("\n\n") || ""
-          textPrompt = isResume ? resumeDelta : frameReplayTurns(promptTurns)
+          textPrompt = resumeShaped() ? resumeDelta : frameReplayTurns(promptTurns)
           // An auxiliary request always replays fresh, often every few
           // seconds over the same growing history. The same text split into
           // blocks, with one breakpoint at the client's reusable prefix, lets
           // the next one read that prefix from cache instead of rewriting it.
           // One SDK input: several would be answered as several turns.
-          if (!isResume && independentCause === "auxiliary-request" && !promptCachingDisabled({ ...profileEnv, ...envOverrides })
+          if (!resumeShaped() && independentCause === "auxiliary-request" && !promptCachingDisabled({ ...profileEnv, ...envOverrides })
             // Loaded settings files can set the same switch through their
             // `env`, which only the CLI resolves; skip the breakpoint then.
             && settingSources.length === 0) {
@@ -4437,6 +4515,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
 
       function rebudgetReplay(reason: string): void {
         if (!freshReplay) return
+        dropReplaySeed(`rebudget:${reason}`)
         // Stripping [1m] changes capacity, not only billing: the previously
         // valid replay must fit the smaller window before another SDK call.
         currentReplayBudget = modelReplayBudget()
@@ -5047,7 +5126,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                   const attemptQuery = buildQueryOptions({
                     prompt: makePrompt(), model, workingDirectory, clientWorkingDirectory: promptClientWorkingDirectory, clientEnvironmentMayDifferFromProxy, systemContext, claudeExecutable,
                     passthrough, stream: false, sdkAgents, passthroughMcp, cleanEnv: profileEnv, envOverrides, hasDeferredTools, earlyStop: earlyStopEnabled, isForwardedToolUse, liftSingleTurnCap: singleTurnCapLifted,
-                    resumeSessionId, isUndo: sdkUndo, resumeSessionAtUuid: undoRollbackUuid ?? passthroughToolCallAssistantUuid, forkSession: busySessionFork || undefined, forkSessionId: managedForkTarget?.sessionId, sdkHooks, blockedTools: pipelineCtx.blockedTools, incompatibleTools: pipelineCtx.incompatibleTools, mcpServerName: adapter.getMcpServerName(), allowedMcpTools: pipelineCtx.allowedMcpTools, onStderr,
+                    resumeSessionId: resumeSessionId ?? replaySeed?.sessionId, isUndo: sdkUndo, resumeSessionAtUuid: undoRollbackUuid ?? passthroughToolCallAssistantUuid, forkSession: busySessionFork || undefined, forkSessionId: managedForkTarget?.sessionId, sdkHooks, blockedTools: pipelineCtx.blockedTools, incompatibleTools: pipelineCtx.incompatibleTools, mcpServerName: adapter.getMcpServerName(), allowedMcpTools: pipelineCtx.allowedMcpTools, onStderr,
                     effort, thinking, taskBudget, outputFormat, betas, settingSources,
                     codeSystemPrompt: sdkFeatures.codeSystemPrompt, clientSystemPrompt: sdkFeatures.clientSystemPrompt === false ? false : undefined,
                     memory: sdkFeatures.memory, dreaming: sdkFeatures.dreaming, sharedMemory: sdkFeatures.sharedMemory,
@@ -5088,6 +5167,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                   // Tool hooks and structured output are committed exposure
                   // even when the iterator has not yielded assistant content.
                   if (didYieldContent || options.priorityAttemptExposure?.committed) throw error
+                  // A seed the SDK could not resume (or that overflowed) replays as text.
+                  if (replaySeed) { dropReplaySeed(`attempt_error:${errMsg.slice(0, 120)}`); continue }
                   if (retryReplayOverflow(errMsg)) continue
 
                   // Retry: the resume was refused, not answered. Both refusals
@@ -6417,7 +6498,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     const attemptQuery = buildQueryOptions({
                       prompt: makePrompt(), model, workingDirectory, clientWorkingDirectory: promptClientWorkingDirectory, clientEnvironmentMayDifferFromProxy, systemContext, claudeExecutable,
                       passthrough, stream: true, sdkAgents, passthroughMcp, cleanEnv: profileEnv, envOverrides, hasDeferredTools, earlyStop: earlyStopEnabled, isForwardedToolUse, liftSingleTurnCap: singleTurnCapLifted,
-                      resumeSessionId, isUndo: sdkUndo, resumeSessionAtUuid: undoRollbackUuid ?? passthroughToolCallAssistantUuid, forkSession: busySessionFork || undefined, forkSessionId: managedForkTarget?.sessionId, sdkHooks, blockedTools: pipelineCtx.blockedTools, incompatibleTools: pipelineCtx.incompatibleTools, mcpServerName: adapter.getMcpServerName(), allowedMcpTools: pipelineCtx.allowedMcpTools, onStderr,
+                      resumeSessionId: resumeSessionId ?? replaySeed?.sessionId, isUndo: sdkUndo, resumeSessionAtUuid: undoRollbackUuid ?? passthroughToolCallAssistantUuid, forkSession: busySessionFork || undefined, forkSessionId: managedForkTarget?.sessionId, sdkHooks, blockedTools: pipelineCtx.blockedTools, incompatibleTools: pipelineCtx.incompatibleTools, mcpServerName: adapter.getMcpServerName(), allowedMcpTools: pipelineCtx.allowedMcpTools, onStderr,
                       effort, thinking, taskBudget, outputFormat, betas, settingSources,
                       codeSystemPrompt: sdkFeatures.codeSystemPrompt, clientSystemPrompt: sdkFeatures.clientSystemPrompt === false ? false : undefined,
                     memory: sdkFeatures.memory, dreaming: sdkFeatures.dreaming, sharedMemory: sdkFeatures.sharedMemory,
@@ -6449,6 +6530,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     // Tool hooks and structured output are committed exposure
                     // even before the first client-visible SSE event.
                     if (didYieldClientEvent || options.priorityAttemptExposure?.committed) throw error
+                    // A seed the SDK could not resume (or that overflowed) replays as text.
+                    if (replaySeed) { dropReplaySeed(`attempt_error:${errMsg.slice(0, 120)}`); continue }
                     if (retryReplayOverflow(errMsg)) continue
 
                     // Retry: the resume was refused, not answered — see the

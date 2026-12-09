@@ -924,8 +924,9 @@ by modification time alone, everything of its kind older than the period:
 
 - transcripts, **including conversations Meridian still maps or pins** -
   their next request finds no transcript to resume and Meridian replays the
-  history the client sent into a fresh session (flattened text trimmed to the
-  model's context window; SDK thinking is not restored);
+  history the client sent into a fresh session (trimmed to the model's context
+  window; through the `passthrough` adapter resumed from a seed transcript
+  with real tool calls, otherwise flattened text; SDK thinking is not restored);
 - file history, plans, tasks, uploads, shell snapshots, debug logs, backups,
   and Claude Code's other caches, jobs and logs.
 

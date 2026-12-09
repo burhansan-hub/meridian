@@ -303,6 +303,7 @@ src/
 │   ├── tools.ts               ← Tool blocking lists, MCP server name, allowed tools
 │   ├── messages.ts            ← Content normalization, message parsing
 │   ├── replay.ts              ← Pure rendering of assistant calls and tool results for SDK replay
+│   ├── replaySeed.ts          ← Pure seed transcript for a passthrough fresh replay (real tool calls, resumed)
 │   ├── types.ts               ← ProxyConfig, ProxyInstance, ProxyServer types
 │   ├── session/
 │   │   ├── index.ts           ← Barrel export
@@ -637,6 +638,25 @@ session and a replay boundary, but updated message counts and hashes are only
 stored after the upstream request succeeds. When Meridian cannot prove that an
 SDK session contains a section of client history, it starts fresh rather than
 silently skipping that section.
+
+**Passthrough fresh replay resumes a seed transcript.** Replayed as user text,
+earlier tool calls read as `[Assistant: Previously called tool: …]`, and the
+model copied that form: it wrote calls into its answer (`<invoke>`,
+`</parameter>`) instead of making them. A fresh replay through the
+`passthrough` adapter in a keyed conversation (not undo, not an auxiliary
+request; other clients and headerless independent tool rounds keep their
+replay) therefore writes the client's history up to its last
+assistant turn as a Claude Code transcript (`replaySeed.ts`: text and tool
+calls under their registered MCP names, results as `tool_result`; thinking and
+server-tool blocks are dropped) next to the turn's fresh target, resumes it with
+`forkSession` into that target, and sends only the live tail; results for the
+last seeded call arrive as real `tool_result` blocks at that call
+(`resumeSessionAt`). History the seed cannot hold faithfully (no earlier
+assistant turn, a system message inside it, a call without its result or a
+result without its call) replays as text as before, and so does a seeded attempt
+that fails before output, once, and a replay that is trimmed again. The seed
+file is removed with the turn's managed pins; a proxy crash in between leaves
+it behind, outside lifecycle bookkeeping.
 
 ## Throttling Contract
 
